@@ -2772,11 +2772,11 @@ function _applyDefaults(skip = null) {   // skip: keys left alone (mtTest keeps 
     _syncSliders();
 }
 _applyDefaults();
-const MOCKTINI_VERSION = '1.74.2';
+const MOCKTINI_VERSION = '1.75.1';
 // The footer shows it (one place to bump; the header comment above is the other).
 document.addEventListener('DOMContentLoaded', () => { const e = document.getElementById('app-version'); if (e) e.textContent = MOCKTINI_VERSION; });
 // ════════════════════════════════════════════════════════════════════════════
-//  Mocktini - 2D Molecular Dynamics  —  v1.74.2
+//  Mocktini - 2D Molecular Dynamics  —  v1.75.1
 // ════════════════════════════════════════════════════════════════════════════
 //
 //  OVERVIEW
@@ -2886,8 +2886,10 @@ document.addEventListener('DOMContentLoaded', () => { const e = document.getElem
 //    breaks only while leaving, Δ paid along ∇Δ mass-weighted over the region
 //    (_rxAmCrossGate, _rxAmLeaving, _rxAmPay / am_cross_gate, am_pay).  ∇Δ: central
 //    differences in f64 on the CPU (the reference), analytic in f32 on the GPU.  The
-//    proposals' crossing filter and the break choice's leaving test use am_form_de /
-//    am_brk_de (the same Δ evaluated directly, without ev_run's arrays).
+//    proposals' crossing filter (rxBreakA, on the candidates the force kernel
+//    leaves) and the break choice's leaving test use am_bond (the same Δ evaluated
+//    directly, without ev_run's arrays).  v1.75.0: every heavy WGSL helper has one
+//    call site per kernel (D3D12 inlines every call; see pair_incl).
 //    Each reactive bead takes part in at most one event per step — a bead with
 //    break-ready bonds picks the one furthest past Eₐ, any other its closest
 //    eligible partner — and an event happens only if both beads picked each
@@ -6200,16 +6202,8 @@ fn rx_eligible(i: u32, ti: u32, j: u32, dd: f32) -> i32 {
     // Crossing form (v1.63.0, plain mode; mirrors _reactCheck's crossIn): a formation
     // that isn't an exchange only in the step where the pair enters the bonded region.
     if (!fullI && !fullJ && (bondedParams.rxFlags & 2u) == 0u && !rx_cross_in(i, j, Ru)) { return -1; }
-    // Angle mode (v1.72.0; mirrors _reactCheck): the formation's whole Δ (bond, new
-    // derived angles, switched pairs) crosses Eₐ this step along the straight-line motion.
-    if (!fullI && !fullJ && (bondedParams.rxFlags & 2u) != 0u) {
-        let ea = rxL.dist[Ru].y;
-        if (!(am_form_de(i, j, Ru, ro.x, ro.y) < ea)) { return -1; }
-        rx_sh = params.dt;
-        let back = am_form_de(i, j, Ru, ro.x, ro.y);
-        rx_sh = 0.0;
-        if (!(back >= ea)) { return -1; }
-    }
+    // Angle mode: the formation's whole-region crossing is checked in rxBreakA
+    // (am_prop_ok, v1.75.0), on the candidates this kernel leaves (cand region).
     // Exchange (v1.65.1; mirrors exchCross): the attacker crosses a partner's distance this step
     // (angle mode too since v1.72.0).
     if ((fullI || fullJ) && !rx_exch_cross(select(j, i, fullI), select(i, j, fullI))) { return -1; }
@@ -6431,39 +6425,24 @@ fn ang_nact(a: u32, b: u32, c: u32) -> f32 {
 }
 // Energy of pair (p, q) included minus excluded: the non-bonded + real-space
 // Coulomb (not frozen↔frozen, within r_c) minus PME's exclusion correction.
-fn pair_incl_E(p: u32, q: u32) -> f32 {
+// (v1.75.0) One function, one nb_pair call: .xy the force on p (−∂/∂x_p), .z the
+// energy.  Every heavy helper has ONE call site per kernel from here on: the
+// D3D12 compiler inlines every call, and v1.72–1.74's repeated call sites made the
+// angle-mode kernels 5–11× larger than v1.71 (NVIDIA/Windows: device lost on load).
+fn pair_incl(p: u32, q: u32) -> vec3<f32> {
     let d = rx_d(p, q);
     let r2 = dot(d, d);
-    if (r2 <= 1e-12) { return 0.0; }
+    if (r2 <= 1e-12) { return vec3<f32>(0.0); }
     var qq = 0.0;
     if (params.coulombK != 0.0) { qq = bd_charge(p) * bd_charge(q); }
-    if (qq == 0.0) {   // uncharged pair (the common case): no Coulomb constants (erfc, exp)
-        if ((rx_frozen(p) && rx_frozen(q)) || r2 >= params.rcSq) { return 0.0; }
-        return nb_pair(rx_ty(p), rx_ty(q), r2, 0.0, CoulC(0.0, 0.0, 1.0, 0.0, 0.0, 0u)).y;
-    }
-    let cc = coul_consts();
-    var e = 0.0;
-    if (!(rx_frozen(p) && rx_frozen(q)) && r2 < params.rcSq) { e += nb_pair(rx_ty(p), rx_ty(q), r2, qq, cc).y; }
-    if (cc.pme != 0u && qq != 0.0) { e -= excl_corr(qq, r2, cc.Ke, cc.alpha).y; }
-    return e;
+    var cc = CoulC(0.0, 0.0, 1.0, 0.0, 0.0, 0u);   // uncharged pair (the common case): no Coulomb constants
+    if (qq != 0.0) { cc = coul_consts(); }
+    var o = vec3<f32>(0.0);
+    if (!(rx_frozen(p) && rx_frozen(q)) && r2 < params.rcSq) { let nb = nb_pair(rx_ty(p), rx_ty(q), r2, qq, cc); o = vec3<f32>(nb.x * d, nb.y); }
+    if (cc.pme != 0u && qq != 0.0) { let ex = excl_corr(qq, r2, cc.Ke, cc.alpha); o -= vec3<f32>(ex.x * d, ex.y); }
+    return o;
 }
-// Force on p from pair (p, q) included (the gradient of pair_incl_E: ∂/∂x_p = −this).
-fn pair_incl_F(p: u32, q: u32) -> vec2<f32> {
-    let d = rx_d(p, q);
-    let r2 = dot(d, d);
-    if (r2 <= 1e-12) { return vec2<f32>(0.0); }
-    var qq = 0.0;
-    if (params.coulombK != 0.0) { qq = bd_charge(p) * bd_charge(q); }
-    if (qq == 0.0) {
-        if ((rx_frozen(p) && rx_frozen(q)) || r2 >= params.rcSq) { return vec2<f32>(0.0); }
-        return nb_pair(rx_ty(p), rx_ty(q), r2, 0.0, CoulC(0.0, 0.0, 1.0, 0.0, 0.0, 0u)).x * d;
-    }
-    let cc = coul_consts();
-    var f = vec2<f32>(0.0);
-    if (!(rx_frozen(p) && rx_frozen(q)) && r2 < params.rcSq) { f += nb_pair(rx_ty(p), rx_ty(q), r2, qq, cc).x * d; }
-    if (cc.pme != 0u && qq != 0.0) { f -= excl_corr(qq, r2, cc.Ke, cc.alpha).x * d; }
-    return f;
-}
+fn pair_incl_E(p: u32, q: u32) -> f32 { return pair_incl(p, q).z; }
 // Derived-angle cache (v1.35.4): per bead nDA entries of 3 u32 — a + 1, m + 1,
 // (c + 1) | rule << 24 (rule = its angle-table entry index) — every derived angle
 // the bead is in (as an end or the centre), packed from the front (a + 1 = 0
@@ -6481,85 +6460,6 @@ fn x13_get(x: u32, y: u32) -> u32 {
         if ((w & 16777215u) == y + 1u) { return w >> 24u; }
     }
     return 0u;
-}
-// Δ of forming slot bond (i, j), rule R, alone (no victims), at x − rx_sh·v (v1.72.0):
-// the bond term, the derived angles the new leg makes at i and at j, and the pairs
-// whose exclusion switches on — (i, j) and each new angle's 1–3 pair.  The same value
-// as ev_run for that event (adding a leg only adds angles), without its arrays, so
-// the force kernel can afford it as the angle-mode crossing filter of rx_eligible.
-fn am_excl_now(p: u32, q: u32) -> bool {
-    return excl_contains(topoBuffer[bondedParams.offExclOff + p], topoBuffer[bondedParams.offExclOff + p + 1u], q) || sl_has(p, q) || x13_get(p, q) > 0u;
-}
-// brk: x is already a leg (the angle exists); its 1–3 pair switches off only if
-// this angle is the pair's one exclusion.
-fn am_one(m: u32, tm: u32, x: u32, rx: i32, y: u32, ry: i32, brk: bool) -> f32 {
-    if (y == x) { return 0.0; }
-    let mt = ang_match(tm, x, rx, y, ry);
-    if (mt.x == 0u) { return 0.0; }
-    let a = mt.x - 1u;
-    let c = mt.y - 1u;
-    var e = 0.0;
-    if (!(rx_frozen(a) && rx_frozen(m) && rx_frozen(c))) { let at = ang_rule_term(a, m, c, mt.z); if (at.ok) { e += at.U; } }
-    var sw = !am_excl_now(a, c);
-    if (brk) {
-        sw = !excl_contains(topoBuffer[bondedParams.offExclOff + a], topoBuffer[bondedParams.offExclOff + a + 1u], c) && !sl_has(a, c) && x13_get(a, c) == 1u;
-    }
-    if (sw) { e -= pair_incl_E(a, c); }
-    return e;
-}
-// Centre m gains (brk: has) leg x (role rx): the derived angles it makes with m's other legs.
-fn am_leg_angles(m: u32, x: u32, rx: i32, brk: bool) -> f32 {
-    let tm = bd_react(m);
-    if ((ang_hdr(tm) >> 16u) == 0u) { return 0.0; }
-    var e = 0.0;
-    var nl = 0u;
-    let lo = topoBuffer[bondedParams.offBondOff + m];
-    let hi = topoBuffer[bondedParams.offBondOff + m + 1u];
-    for (var b = lo; b < hi; b++) {
-        let base = topoBuffer[bondedParams.offBondCSR + b] * 4u;
-        let p0 = topoBuffer[base];
-        let y = select(p0, topoBuffer[base + 1u], p0 == m);
-        if (y == m || nl >= LEGMAX) { continue; }
-        nl++;
-        e += am_one(m, tm, x, rx, y, -2, brk);
-    }
-    let n = sl_n(m);
-    let pol = site_polar(tm);
-    for (var k = 0u; k < n; k++) {
-        let p1 = sl_get(m, k);
-        if (p1 == 0u || nl >= LEGMAX) { continue; }
-        nl++;
-        e += am_one(m, tm, x, rx, p1 - 1u, select(-1, i32(k), pol), brk);
-    }
-    return e;
-}
-fn am_form_de(i: u32, j: u32, R: u32, ri: i32, rj: i32) -> f32 {
-    let bp = rxL.bond[R];
-    let r = length(rx_d(i, j));
-    var e = select(0.5 * bp.x * (r - bp.y) * (r - bp.y) - bp.z, 0.0, rx_frozen(i) && rx_frozen(j));
-    if (!am_excl_now(i, j)) { e -= pair_incl_E(i, j); }
-    e += am_leg_angles(i, j, select(-1, ri, site_polar(bd_react(i))), false);
-    e += am_leg_angles(j, i, select(-1, rj, site_polar(bd_react(j))), false);
-    return e;
-}
-// The same for breaking slot bond (i, j): Δ = U(bonded) − U(unbonded), as brk_delta,
-// but evaluated directly (at x − rx_sh·v) for the leaving test.  A leg's role is
-// that of the slot it sits in.
-fn am_slot_role(m: u32, x: u32) -> i32 {
-    if (!site_polar(bd_react(m))) { return -1; }
-    let n = sl_n(m);
-    for (var k = 0u; k < n; k++) { if (sl_get(m, k) == x + 1u) { return i32(k); } }
-    return -1;
-}
-fn am_brk_de(i: u32, j: u32, R: u32) -> f32 {
-    let bp = rxL.bond[R];
-    let r = length(rx_d(i, j));
-    var e = select(0.5 * bp.x * (r - bp.y) * (r - bp.y) - bp.z, 0.0, rx_frozen(i) && rx_frozen(j));
-    let st = excl_contains(topoBuffer[bondedParams.offExclOff + i], topoBuffer[bondedParams.offExclOff + i + 1u], j);
-    if (!st && x13_get(i, j) == 0u) { e -= pair_incl_E(i, j); }
-    e += am_leg_angles(i, j, am_slot_role(i, j), true);
-    e += am_leg_angles(j, i, am_slot_role(j, i), true);
-    return e;
 }
 `;
 const wgslRenderCode = `
@@ -7771,12 +7671,10 @@ fn x13_used(x: u32) -> u32 {
     return c;
 }
 const PMAX: u32 = 48u;
-// Analytic ∇Δ (v1.72.0): with gOn, ev_run also adds each term's gradient per bead
-// (∂Δ/∂x_b) to gB / gV — bond k(r − r0)·d/r, angle −pref·(gi, gk) / +pref·(gi + gk),
-// pair switch ∓F.  Exact (the CPU uses central differences as the reference).
-// More than GMAX beads with a gradient: gOk = false (the event doesn't happen).
+// Analytic ∇Δ (v1.72.0; am_bond since v1.75.0): per bead ∂Δ/∂x_b in gB / gV.
+// Exact (the CPU uses central differences as the reference).  More than GMAX
+// beads with a gradient: gOk = false (the event doesn't happen).
 const GMAX: u32 = 32u;
-var<private> gOn: bool = false;
 var<private> gOk: bool = true;
 var<private> gN: u32 = 0u;
 var<private> gB: array<u32, 32>;
@@ -7819,12 +7717,6 @@ fn ev_run(md: Mod, doPatch: bool) -> EvR {
         if (R < 0) { continue; }
         de += sg * rx_bondE(b - 1u, v - 1u, u32(R));
         if (doPatch) { bond_patch(b - 1u, v - 1u, u32(R), sg); }
-        if (gOn && !(rx_frozen(b - 1u) && rx_frozen(v - 1u))) {
-            let bp = rxL.bond[u32(R)];
-            let d = rx_d(b - 1u, v - 1u);
-            let r = length(d);
-            if (r > 0.0) { let gp = (sg * bp.x * (r - bp.y) / r) * d; g_add(b - 1u, gp); g_add(v - 1u, -gp); }
-        }
         var f = false;
         for (var e = 0u; e < np; e++) { if ((pp[e] == b - 1u && pq[e] == v - 1u) || (pp[e] == v - 1u && pq[e] == b - 1u)) { f = true; } }
         if (!f) { if (np < PMAX) { pp[np] = b - 1u; pq[np] = v - 1u; pd[np] = 0; np++; } else { ok = false; } }
@@ -7850,11 +7742,6 @@ fn ev_run(md: Mod, doPatch: bool) -> EvR {
                         if (at.ok) {
                             de += sg * at.U;
                             if (doPatch) { ang_patch(a, m, c, at, sg); }
-                            if (gOn) {
-                                g_add(a, -sg * at.pref * at.gi);
-                                g_add(c, -sg * at.pref * at.gk);
-                                g_add(m, sg * at.pref * (at.gi + at.gk));
-                            }
                         }
                     }
                     let dc = select(-1, 1, st == 1u);
@@ -7891,8 +7778,7 @@ fn ev_run(md: Mod, doPatch: bool) -> EvR {
         if (e0 != e1) {
             let ui = pair_incl_E(p, q);
             de += select(ui, -ui, e1);           // → excluded: −(included − excluded)
-            if (gOn) { let s1 = select(1.0, -1.0, e1); let fp = pair_incl_F(p, q); g_add(p, -s1 * fp); g_add(q, s1 * fp); }
-            if (doPatch) { let sg = select(1.0, -1.0, e1); pair_patch_side(p, q, sg); pair_patch_side(q, p, sg); }
+            if (doPatch) { let sg = select(1.0, -1.0, e1); for (var sd = 0u; sd < 2u; sd++) { pair_patch_side(select(p, q, sd == 1u), select(q, p, sd == 1u), sg); } }
         }
         if (doPatch && pd[e] != 0) { x13_add(p, q, pd[e]); x13_add(q, p, pd[e]); }
     }
@@ -7914,105 +7800,141 @@ fn ev_run(md: Mod, doPatch: bool) -> EvR {
     return EvR(de, ok);
 }
 // ── Angle mode as a crossing (v1.72.0; mirrors _rxAmCrossGate / _rxAmLeaving /
-// _rxAmPay).  Δ(t) = ev_run with every bead at x − t·v (rx_sh).  Formation: Δ
-// crosses Eₐ downward this step, judged at the crossing (bisection): ½·Δ̇²/W
-// (W = Σ|∇_bΔ|²/m_b) plus the free pair energy between there and now must cover
-// max(0, Δ*).  Break: Δ rising along the motion.  Payment along ∇Δ, mass-weighted.
-fn am_de(md: Mod, t: f32) -> f32 {
-    rx_sh = t;
-    let r = ev_run(md, false);
+// _rxAmPay).  Formation: Δ crosses Eₐ downward this step, judged at the crossing
+// (bisection): ½·Δ̇²/W (W = Σ|∇_bΔ|²/m_b) plus the free pair energy between there
+// and now must cover max(0, Δ*).  Break: Δ rising along the motion.  Payment along
+// ∇Δ, mass-weighted.  Positions at x − t·v through rx_sh.
+//
+// am_bond (v1.75.0; was am_form_de / am_brk_de / amg_*): Δ of ONE slot bond (i, j)
+// formed (brk false) or broken (brk true), and with grad its gradient into gB / gV.
+// Δ = bond term + the derived angles the bond's leg makes at i and at j (adding a
+// leg only adds angles; removing it only removes them) − the included energy of
+// each pair whose exclusion switches: (i, j), and each such angle's 1–3 pair
+// (formed: not excluded yet; broken: this angle its only exclusion).  The same
+// value as ev_run for that event, without its arrays.  Written with ONE call site
+// per heavy helper (one loop over both centres and all legs).
+fn am_slot_role(m: u32, x: u32) -> i32 {
+    if (!site_polar(bd_react(m))) { return -1; }
+    let n = sl_n(m);
+    for (var k = 0u; k < n; k++) { if (sl_get(m, k) == x + 1u) { return i32(k); } }
+    return -1;
+}
+fn am_excl_now(p: u32, q: u32) -> bool {
+    return excl_contains(topoBuffer[bondedParams.offExclOff + p], topoBuffer[bondedParams.offExclOff + p + 1u], q) || sl_has(p, q) || x13_get(p, q) > 0u;
+}
+fn am_bond(i: u32, j: u32, R: u32, ri: i32, rj: i32, brk: bool, grad: bool) -> f32 {
+    var e = 0.0;
+    let bp = rxL.bond[R];
+    let dij = rx_d(i, j);
+    let r = length(dij);
+    if (!(rx_frozen(i) && rx_frozen(j))) {
+        e += 0.5 * bp.x * (r - bp.y) * (r - bp.y) - bp.z;
+        if (grad && r > 0.0) { let gp = (bp.x * (r - bp.y) / r) * dij; g_add(i, gp); g_add(j, -gp); }
+    }
+    var swij = false;
+    if (brk) { swij = !excl_contains(topoBuffer[bondedParams.offExclOff + i], topoBuffer[bondedParams.offExclOff + i + 1u], j) && x13_get(i, j) == 0u; }
+    else { swij = !am_excl_now(i, j); }
+    // s = 0, 1: the derived angles at centre i, j; s = 2: the pair (i, j) itself.
+    // Every switched pair is evaluated at the bottom of the inner loop: one
+    // pair_incl site and no per-thread arrays (v1.75.1; v1.75.0 collected them).
+    for (var s = 0u; s < 3u; s++) {
+        let ijPass = s == 2u;
+        let m = select(i, j, s == 1u);
+        let x = select(j, i, s == 1u);
+        let tm = bd_react(m);
+        var tot = 1u;
+        var lo = 0u;
+        var nSt = 0u;
+        var pol = false;
+        var rx = -1;
+        if (!ijPass) {
+            if ((ang_hdr(tm) >> 16u) == 0u) { continue; }
+            pol = site_polar(tm);
+            rx = select(-1, select(ri, rj, s == 1u), pol);
+            if (brk) { rx = am_slot_role(m, x); }
+            lo = topoBuffer[bondedParams.offBondOff + m];
+            nSt = topoBuffer[bondedParams.offBondOff + m + 1u] - lo;
+            tot = nSt + sl_n(m);
+        }
+        var nl = 0u;
+        for (var q = 0u; q < tot; q++) {
+            var pa = i;
+            var pc = j;
+            var sw = swij;
+            if (!ijPass) {
+                var y = 0u;
+                var ry = -2;
+                if (q < nSt) {
+                    let base = topoBuffer[bondedParams.offBondCSR + lo + q] * 4u;
+                    let p0 = topoBuffer[base];
+                    y = select(p0, topoBuffer[base + 1u], p0 == m);
+                    if (y == m) { continue; }
+                } else {
+                    let k = q - nSt;
+                    let p1 = sl_get(m, k);
+                    if (p1 == 0u) { continue; }
+                    y = p1 - 1u;
+                    ry = select(-1, i32(k), pol);
+                }
+                if (nl >= LEGMAX) { continue; }
+                nl++;
+                if (y == x) { continue; }
+                let mt = ang_match(tm, x, rx, y, ry);
+                if (mt.x == 0u) { continue; }
+                pa = mt.x - 1u;
+                pc = mt.y - 1u;
+                if (!(rx_frozen(pa) && rx_frozen(m) && rx_frozen(pc))) {
+                    let at = ang_rule_term(pa, m, pc, mt.z);
+                    if (at.ok) {
+                        e += at.U;
+                        if (grad) { g_add(pa, -at.pref * at.gi); g_add(pc, -at.pref * at.gk); g_add(m, at.pref * (at.gi + at.gk)); }
+                    }
+                }
+                sw = !am_excl_now(pa, pc);
+                if (brk) { sw = !excl_contains(topoBuffer[bondedParams.offExclOff + pa], topoBuffer[bondedParams.offExclOff + pa + 1u], pc) && !sl_has(pa, pc) && x13_get(pa, pc) == 1u; }
+            }
+            if (sw) {   // e −= U_incl; ∂/∂x_p of −U_incl = +F_p
+                let pr = pair_incl(pa, pc);
+                e -= pr.z;
+                if (grad) { g_add(pa, pr.xy); g_add(pc, -pr.xy); }
+            }
+        }
+    }
+    return e;
+}
+// Δ of an event with one bond: md a formation without victims or a break.
+fn am_md_bond(md: Mod, grad: bool) -> f32 {
+    let f = md.ap != 0u;
+    let i = select(md.rb0, md.ap, f) - 1u;
+    let j = select(md.rv0, md.aq, f) - 1u;
+    return am_bond(i, j, u32(max(0, sl_pair_rule(bd_react(i), bd_react(j)))), select(0, md.rp, f), select(0, md.rq, f), !f, grad);
+}
+// Proposal check (rxBreakA): a formation that isn't an exchange crosses Eₐ this
+// step (Δ now < Eₐ ≤ Δ one step back).  Exchanges were filtered in rx_eligible.
+fn am_prop_ok(i: u32, j: u32) -> bool {
+    let ti = bd_react(i);
+    let tj = bd_react(j);
+    let R = sl_pair_rule(ti, tj);
+    if (R < 0) { return false; }
+    let ro = rx_roles(i, ti, j, tj, u32(R));
+    if (sl_free(i, ti, ro.x) < 0 || sl_free(j, tj, ro.y) < 0) { return true; }
+    let ea = rxL.dist[u32(R)].y;
+    // s = 0: Δ now < Eₐ (most candidates stop here); s = 1: Δ one step back ≥ Eₐ.
+    var ok = true;
+    for (var s = 0u; s < 2u; s++) {
+        rx_sh = select(0.0, params.dt, s == 1u);
+        let e = am_bond(i, j, u32(R), ro.x, ro.y, false, false);
+        if ((s == 0u && !(e < ea)) || (s == 1u && !(e >= ea))) { ok = false; break; }
+    }
     rx_sh = 0.0;
-    return r.de;
+    return ok;
 }
 struct AmN { ok: bool, xid: f32, W: f32, }
-// ∇Δ of one bond formed or broken, without ev_run (v1.74.0): the gradient of
-// am_form_de / am_brk_de term by term — bond k(r − r0)·d/r, each angle the new
-// (or removed) leg makes −pref·gi / −pref·gk / +pref·(gi + gk), each switched pair
-// ±F.  The same terms as ev_run's gradient mode (the CPU's central differences
-// are the reference).  KEEP IN SYNC with am_one / am_leg_angles / am_form_de / am_brk_de.
-fn amg_one(m: u32, tm: u32, x: u32, rx: i32, y: u32, ry: i32, brk: bool) {
-    if (y == x) { return; }
-    let mt = ang_match(tm, x, rx, y, ry);
-    if (mt.x == 0u) { return; }
-    let a = mt.x - 1u;
-    let c = mt.y - 1u;
-    if (!(rx_frozen(a) && rx_frozen(m) && rx_frozen(c))) {
-        let at = ang_rule_term(a, m, c, mt.z);
-        if (at.ok) { g_add(a, -at.pref * at.gi); g_add(c, -at.pref * at.gk); g_add(m, at.pref * (at.gi + at.gk)); }
-    }
-    var sw = !am_excl_now(a, c);
-    if (brk) {
-        sw = !excl_contains(topoBuffer[bondedParams.offExclOff + a], topoBuffer[bondedParams.offExclOff + a + 1u], c) && !sl_has(a, c) && x13_get(a, c) == 1u;
-    }
-    if (sw) { let fa = pair_incl_F(a, c); g_add(a, fa); g_add(c, -fa); }   // e −= U_incl
-}
-fn amg_legs(m: u32, x: u32, rx: i32, brk: bool) {
-    let tm = bd_react(m);
-    if ((ang_hdr(tm) >> 16u) == 0u) { return; }
-    var nl = 0u;
-    let lo = topoBuffer[bondedParams.offBondOff + m];
-    let hi = topoBuffer[bondedParams.offBondOff + m + 1u];
-    for (var b = lo; b < hi; b++) {
-        let base = topoBuffer[bondedParams.offBondCSR + b] * 4u;
-        let p0 = topoBuffer[base];
-        let y = select(p0, topoBuffer[base + 1u], p0 == m);
-        if (y == m || nl >= LEGMAX) { continue; }
-        nl++;
-        amg_one(m, tm, x, rx, y, -2, brk);
-    }
-    let n = sl_n(m);
-    let pol = site_polar(tm);
-    for (var k = 0u; k < n; k++) {
-        let p1 = sl_get(m, k);
-        if (p1 == 0u || nl >= LEGMAX) { continue; }
-        nl++;
-        amg_one(m, tm, x, rx, p1 - 1u, select(-1, i32(k), pol), brk);
-    }
-}
-fn amg_bond(i: u32, j: u32, R: u32, pairSw: bool) {
-    if (!(rx_frozen(i) && rx_frozen(j))) {
-        let bp = rxL.bond[R];
-        let d = rx_d(i, j);
-        let r = length(d);
-        if (r > 0.0) { let gp = (bp.x * (r - bp.y) / r) * d; g_add(i, gp); g_add(j, -gp); }
-    }
-    if (pairSw) { let fi = pair_incl_F(i, j); g_add(i, fi); g_add(j, -fi); }
-}
-// md is a formation without victims or a break: the cheap gradient; else ev_run's.
-fn am_grad(md: Mod) -> bool {
-    if (md.ap != 0u && md.rb0 == 0u && md.rb1 == 0u) {
-        let i = md.ap - 1u;
-        let j = md.aq - 1u;
-        let R = sl_pair_rule(bd_react(i), bd_react(j));
-        if (R < 0) { return false; }
-        amg_bond(i, j, u32(R), !am_excl_now(i, j));
-        amg_legs(i, j, select(-1, md.rp, site_polar(bd_react(i))), false);
-        amg_legs(j, i, select(-1, md.rq, site_polar(bd_react(j))), false);
-        return true;
-    }
-    if (md.ap == 0u && md.rb0 != 0u && md.rb1 == 0u) {
-        let i = md.rb0 - 1u;
-        let j = md.rv0 - 1u;
-        let R = sl_pair_rule(bd_react(i), bd_react(j));
-        if (R < 0) { return false; }
-        let st = excl_contains(topoBuffer[bondedParams.offExclOff + i], topoBuffer[bondedParams.offExclOff + i + 1u], j);
-        amg_bond(i, j, u32(R), !st && x13_get(i, j) == 0u);
-        amg_legs(i, j, am_slot_role(i, j), true);
-        amg_legs(j, i, am_slot_role(j, i), true);
-        return true;
-    }
-    gOn = true;
-    let r = ev_run(md, false);
-    gOn = false;
-    return r.ok;
-}
-// ∇Δ at x − t·v into gB / gV; xid = Σ ∇_bΔ·v_b, W = Σ |∇_bΔ|²/m_b (frozen: 0).
-// (For a break the gradient is of the bond's Δ = −ev_run's de: the sign cancels
-// in the payment, λ·∇Δ is the same.)
-fn am_normal(md: Mod, t: f32) -> AmN {
-    gOk = true; gN = 0u; rx_sh = t;
-    let ok = am_grad(md);
-    rx_sh = 0.0;
+// From ∇Δ (in gB / gV): xid = Σ ∇_bΔ·v_b, W = Σ |∇_bΔ|²/m_b (frozen: 0).
+// md is always a formation without victims or a break here (exchanges pay along
+// ∇ξ).  For a break the gradient is of the bond's Δ = −ev_run's de: the sign
+// cancels in the payment, λ·∇Δ is the same.
+fn am_normal_g() -> AmN {   // from the gradient just left in gB / gV
     var X: AmN;
     X.xid = 0.0; X.W = 0.0;
     for (var k = 0u; k < gN; k++) {
@@ -8020,31 +7942,31 @@ fn am_normal(md: Mod, t: f32) -> AmN {
         X.xid += dot(gV[k], particles[b].vel);
         X.W += dot(gV[k], gV[k]) * rx_inv(b);
     }
-    X.ok = ok && gOk && X.W > 0.0;
+    X.ok = gOk && X.W > 0.0;
     return X;
 }
-// Δ(t) of a formation alone via am_form_de (v1.73.0): the same value as ev_run
-// without its arrays — the bisection used to run ev_run ~26 times per candidate
-// and made rx-decide-ang the bottleneck (perf-rx: 0.48 ms of 0.85 ms per step).
-fn am_fde(md: Mod, t: f32) -> f32 {
-    rx_sh = t;
-    let e = am_form_de(md.ap - 1u, md.aq - 1u, u32(sl_pair_rule(bd_react(md.ap - 1u), bd_react(md.aq - 1u))), md.rp, md.rq);
-    rx_sh = 0.0;
-    return e;
-}
+// The crossing search as ONE loop (one am_bond site): q = 0 Δ(0) < Eₐ, q = 1
+// Δ(dt) ≥ Eₐ, q = 2..25 bisection, q = 26 Δ and its gradient at the crossing.
 fn am_cross_gate(md: Mod, ea: f32, i: u32, j: u32, R: u32) -> bool {
     let dt = params.dt;
-    if (!(am_fde(md, 0.0) < ea) || !(am_fde(md, dt) >= ea)) { return false; }
     var lo = 0.0;
     var hi = dt;
-    for (var q = 0; q < 24; q++) {
-        let m = 0.5 * (lo + hi);
-        if (am_fde(md, m) < ea) { lo = m; } else { hi = m; }
+    var dStar = 0.0;
+    for (var q = 0u; q < 27u; q++) {
+        var t = 0.5 * (lo + hi);
+        if (q == 0u) { t = 0.0; } else if (q == 1u) { t = dt; } else if (q == 26u) { t = hi; }
+        gOk = true; gN = 0u;
+        rx_sh = t;
+        let e = am_md_bond(md, q == 26u);
+        rx_sh = 0.0;
+        if (q == 0u) { if (!(e < ea)) { return false; } }
+        else if (q == 1u) { if (!(e >= ea)) { return false; } }
+        else if (q < 26u) { if (e < ea) { lo = t; } else { hi = t; } }
+        else { dStar = e; }
     }
     let ts = hi;
-    let X = am_normal(md, ts);
+    let X = am_normal_g();
     if (!X.ok) { return false; }
-    let dStar = am_fde(md, ts);
     let d0 = rx_d(i, j);
     rx_sh = ts;
     let ds = rx_d(i, j);
@@ -8053,7 +7975,9 @@ fn am_cross_gate(md: Mod, ea: f32, i: u32, j: u32, R: u32) -> bool {
     return kStar >= max(0.0, dStar);
 }
 fn am_pay(md: Mod, dPE: f32) -> bool {
-    let X = am_normal(md, 0.0);
+    gOk = true; gN = 0u;
+    am_md_bond(md, true);
+    let X = am_normal_g();
     if (!X.ok) { return dPE == 0.0; }
     let meff = 1.0 / X.W;
     let K2 = 0.5 * meff * X.xid * X.xid - dPE;
@@ -8170,6 +8094,17 @@ fn rxBreakA(@builtin(global_invocation_id) id: vec3<u32>) {
     atomicStore(&claims[i], 4294967295u);
     let ti = bd_react(i);
     if (ti == 0u || rx_frozen(i)) { return; }
+    // Proposal (v1.75.0): the closest candidate whose formation crosses (the force
+    // kernel left the eligible ones in order; exchanges pass as they are).
+    if (sc_prop(i) != 0u) {
+        var pj = 0u;
+        for (var c = 0u; c < 4u; c++) {
+            let cj = topoBuffer[bondedParams.offScratch + 7u * N + 4u * i + c];
+            if (cj == 0u) { break; }
+            if (am_prop_ok(i, cj - 1u)) { pj = cj; break; }
+        }
+        topoBuffer[bondedParams.offScratch + i] = pj;
+    }
     var best = -1.0;
     var bk = 0u;
     let nI = sl_n(i);
@@ -8184,12 +8119,15 @@ fn rxBreakA(@builtin(global_invocation_id) id: vec3<u32>) {
         let delta = brk_delta(i, j);
         let ea = rxL.dist[Ru].y;
         if (!(delta >= ea)) { continue; }
-        // Leaving only (v1.72.0; mirrors _rxAmLeaving): Δ rising along the motion.
-        let now = am_brk_de(i, j, Ru);
-        rx_sh = params.dt;
-        let back = am_brk_de(i, j, Ru);
+        // Leaving only (v1.72.0; mirrors _rxAmLeaving): Δ rising along the motion
+        // (one am_bond site: s = 0 now, s = 1 one step back).
+        var dd = vec2<f32>(0.0);
+        for (var s = 0u; s < 2u; s++) {
+            rx_sh = select(0.0, params.dt, s == 1u);
+            dd[s] = am_bond(min(i, j), max(i, j), Ru, 0, 0, true, false);
+        }
         rx_sh = 0.0;
-        if (!(back < now)) { continue; }
+        if (!(dd.y < dd.x)) { continue; }
         let over = delta - ea;
         if (over > best || (over == best && p1 < bk)) { best = over; bk = p1; }
     }
@@ -8241,10 +8179,16 @@ fn decideOne(i: u32) {
         if (fj) { vj = rx_victimA(j, tj, ro.y); if (vj == 0u) { topoBuffer[decAt] = 3u; return; } }
         if (vi != 0u) { md.rb0 = i + 1u; md.rv0 = vi; }
         if (vj != 0u) { md.rb1 = j + 1u; md.rv1 = vj; }
+        // dV (the victims' removal alone) and the whole event: one ev_run site (v1.75.0).
         var dV = 0.0;
-        if (vi != 0u || vj != 0u) { dV = ev_run(md, false).de; }
+        var ev = EvR(0.0, false);
+        for (var ps = select(1u, 0u, vi != 0u || vj != 0u); ps < 2u; ps++) {
+            var mm = md;
+            if (ps == 1u) { mm.ap = i + 1u; mm.aq = j + 1u; mm.rp = ro.x; mm.rq = ro.y; }
+            let r = ev_run(mm, false);
+            if (ps == 0u) { dV = r.de; } else { ev = r; }
+        }
         md.ap = i + 1u; md.aq = j + 1u; md.rp = ro.x; md.rq = ro.y;
-        let ev = ev_run(md, false);
         if (!ev.ok || !(ev.de - dV < ea)) { topoBuffer[decAt] = 3u; return; }
         if (fi || fj) {   // v1.45.0: judged at the crossing
             let c = select(j, i, fi);
@@ -8734,10 +8678,20 @@ fn computeForces(@builtin(global_invocation_id) id: vec3<u32>) {
     particles[i].force = force;
     particles[i].pe    = pe_share * 0.5 + tzPE;
     if (bondedParams.nSlots > 0u) {
+        // Angle mode (v1.75.0): every eligible candidate, closest first, goes to the
+        // cand region (scratch 7N + 4i); rxBreakA picks the first that crosses.
+        let am = (bondedParams.rxFlags & 2u) != 0u;
         var rxJ = 0u;
+        var nc = 0u;
         for (var c = 0u; c < 4u; c++) {
-            if (rxC[c] != 0u && rx_eligible(i, ti_rx, rxC[c] - 1u, rxD[c]) >= 0) { rxJ = rxC[c]; break; }
+            if (rxC[c] != 0u && rx_eligible(i, ti_rx, rxC[c] - 1u, rxD[c]) >= 0) {
+                if (rxJ == 0u) { rxJ = rxC[c]; }
+                if (!am) { break; }
+                topoBuffer[bondedParams.offScratch + 7u * params.N + 4u * i + nc] = rxC[c];
+                nc++;
+            }
         }
+        if (am) { for (; nc < 4u; nc++) { topoBuffer[bondedParams.offScratch + 7u * params.N + 4u * i + nc] = 0u; } }
         topoBuffer[bondedParams.offScratch + i] = rxJ;
     }
     // Per-bead pair virial (v1.19.1).  Stored in the spare tail of reductionBuffer
@@ -9862,8 +9816,8 @@ class MD2D_WebGPU {
         const offExclCSR   = offAngleOff  + secAngleOff;
         const offExclOff   = offExclCSR   + secExclCSR;
         const offSlots     = offExclOff   + secExclOff;            // N·S slots (v1.29.0)
-        const offScratch   = offSlots     + Math.max(1, N * SP.S);  // 7N: proposals, breaks, decisions, victims, event ΔPE / break mask, 2 worklists
-        const offRxPair    = offScratch   + Math.max(7, 7 * N);     // tag-pair → rule table (v1.30.0)
+        const offScratch   = offSlots     + Math.max(1, N * SP.S);  // 11N: proposals, breaks, decisions, victims, event ΔPE / break mask, 2 worklists, 4N angle-mode candidates (v1.75.0)
+        const offRxPair    = offScratch   + Math.max(11, 11 * N);   // tag-pair → rule table (v1.30.0)
         const offRxSite    = offRxPair    + (SP.S > 0 ? RX_PAIR_TABLE_U32 : 1);   // site table (v1.32.0)
         // Angle rules (v1.34.0): rule table + derived 1–3 cache (only in angle mode).
         const AG = (SP.S > 0) ? _rxGpuAngles(this) : null;
